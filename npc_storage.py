@@ -1,4 +1,4 @@
-"""SQLite schema, transactions and single-slot checkpoints for the NPC prototype."""
+"""SQLite schema, transactions and world snapshots for the NPC prototype."""
 
 import json
 import sqlite3
@@ -8,11 +8,25 @@ from pathlib import Path
 
 DB_PATH = Path(__file__).resolve().with_name("npc_memory.sqlite3")
 APPLICATION_ID = 0x4E50434D  # NPCM
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 3
 INITIAL_REACTION = "No interaction yet."
 DEFAULT_PROFILE = (0.0, 8.0, 4.0)  # epsilon, positive and negative half-lives in days
 
-SCHEMA = (
+# Version 1 snapshots (including the old JSON importer) contain these fields.
+V1_NPC_COLUMNS = (
+    "slot", "npc_id", "position", "epsilon", "positive_half_life", "negative_half_life",
+    "created_day", "last_interaction_day", "rescued", "take_count", "last_reaction", "extra_json",
+)
+V2_NPC_COLUMNS = (
+    "active INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1))",
+    "positive_trust REAL NOT NULL DEFAULT 0 CHECK (positive_trust BETWEEN 0 AND 1)",
+    "negative_trust REAL NOT NULL DEFAULT 0 CHECK (negative_trust BETWEEN -1 AND 0)",
+    "trust_day REAL NOT NULL DEFAULT 0 CHECK (trust_day >= 0)",
+    "last_response REAL DEFAULT NULL",
+    "last_recall REAL NOT NULL DEFAULT 0",
+)
+
+V1_SCHEMA = (
     """CREATE TABLE worlds (
         slot TEXT PRIMARY KEY CHECK (slot IN ('live', 'saved')),
         game_day REAL NOT NULL CHECK (game_day >= 0),
@@ -55,6 +69,22 @@ SCHEMA = (
         details TEXT NOT NULL
     )""",
 )
+MIGRATE_V1 = tuple(f"ALTER TABLE npcs ADD COLUMN {column}" for column in V2_NPC_COLUMNS)
+
+WORLD_SCHEMA = """CREATE TABLE {table} (
+    slot TEXT NOT NULL PRIMARY KEY CHECK (slot IN ('live', 'saved') OR slot GLOB 'named/?*'),
+    game_day REAL NOT NULL CHECK (game_day >= 0),
+    selected_id TEXT,
+    revision INTEGER NOT NULL DEFAULT 1 CHECK (revision > 0),
+    FOREIGN KEY (slot, selected_id) REFERENCES npcs(slot, npc_id) DEFERRABLE INITIALLY DEFERRED
+)"""
+MIGRATE_V2 = (
+    WORLD_SCHEMA.format(table="worlds_v3"),
+    """INSERT INTO worlds_v3 (slot, game_day, selected_id) SELECT slot, game_day, selected_id FROM worlds""",
+    "DROP TABLE worlds",
+    "ALTER TABLE worlds_v3 RENAME TO worlds",
+)
+SCHEMA = (WORLD_SCHEMA.format(table="worlds"), *V1_SCHEMA[1:], *MIGRATE_V1)
 
 
 @contextmanager
@@ -83,18 +113,29 @@ def connect(path, *, readonly=False):
     db = sqlite3.connect(target, uri=readonly, isolation_level=None)
     db.row_factory = sqlite3.Row
     try:
-        db.execute("PRAGMA foreign_keys = ON")
+        # Rebuilding the parent table must not cascade into existing rosters and timelines.
+        db.execute("PRAGMA foreign_keys = OFF")
         with transaction(db, write=not readonly):
             version = db.execute("PRAGMA user_version").fetchone()[0]
             app = db.execute("PRAGMA application_id").fetchone()[0]
-            if (version, app) != (SCHEMA_VERSION, APPLICATION_ID):
+            if (app, version) == (APPLICATION_ID, SCHEMA_VERSION):
+                statements = ()
+            elif app == APPLICATION_ID and version in (1, 2):
+                upgrade = MIGRATE_V1 + MIGRATE_V2 if version == 1 else MIGRATE_V2
+                statements = () if readonly else upgrade
+            else:
                 occupied = db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
                 if readonly or occupied or version or app:
                     raise ValueError("Unrecognized NPC database or unsupported schema version.")
-                for statement in SCHEMA:
+                statements = SCHEMA
+            if statements:
+                for statement in statements:
                     db.execute(statement)
+                if db.execute("PRAGMA foreign_key_check").fetchone() is not None:
+                    raise sqlite3.IntegrityError("Existing NPC database contains a broken reference.")
                 db.execute(f"PRAGMA application_id = {APPLICATION_ID}")
                 db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+        db.execute("PRAGMA foreign_keys = ON")
         return db
     except BaseException:
         db.close()
@@ -103,24 +144,35 @@ def connect(path, *, readonly=False):
 
 # These three tables belong to a checkpoint. The full operation log spans checkpoints.
 def read_slot(db, slot):
-    result = {}
-    for table in ("worlds", "npcs", "events"):
+    world = db.execute("SELECT game_day, selected_id FROM worlds WHERE slot=?", (slot,)).fetchone()
+    if world is None:
+        raise FileNotFoundError("No manual save yet. Use Save to create one.")
+    result = {"worlds": [tuple(world)]}
+    for table in ("npcs", "events"):
         rows = db.execute(f"SELECT * FROM {table} WHERE slot = ?", (slot,))
         result[table] = [tuple(row)[1:] for row in rows]
-    if not result["worlds"]:
-        raise FileNotFoundError("No manual save yet. Use Save to create one.")
     return result
 
 
 def replace_slot(db, slot, snapshot):
-    """The caller's transaction covers all three tables, including the old-slot removal."""
-    db.execute("DELETE FROM worlds WHERE slot = ?", (slot,))
-    for table in ("worlds", "npcs", "events"):
+    """Replace one complete world and advance its revision in the caller's transaction."""
+    db.execute(
+        """INSERT INTO worlds (slot,game_day,selected_id) VALUES (?,?,?)
+           ON CONFLICT(slot) DO UPDATE SET game_day=excluded.game_day, selected_id=excluded.selected_id,
+                                          revision=worlds.revision+1""",
+        (slot, *snapshot["worlds"][0]),
+    )
+    db.execute("DELETE FROM events WHERE slot=?", (slot,))
+    db.execute("DELETE FROM npcs WHERE slot=?", (slot,))
+    for table in ("npcs", "events"):
         rows = snapshot[table]
         if rows:
             placeholders = ",".join("?" for _ in range(1 + len(rows[0])))
+            target = table
+            if table == "npcs" and len(rows[0]) + 1 == len(V1_NPC_COLUMNS):
+                target = f"npcs ({', '.join(V1_NPC_COLUMNS)})"
             db.executemany(
-                f"INSERT INTO {table} VALUES ({placeholders})",
+                f"INSERT INTO {target} VALUES ({placeholders})",
                 ((slot, *row) for row in rows),
             )
 
