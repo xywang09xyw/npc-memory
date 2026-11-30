@@ -40,22 +40,54 @@ class LoadDialog(UIWindow):
     def __init__(self, manager, saves):
         super().__init__(centered(manager, (552, 406)), manager, window_display_title="读档")
         self.set_blocking(True)
-        self.saves = saves
-        label = "选择要读取的存档" if saves else "还没有手动存档。可以先在主面板点击「存档」。"
-        UILabel(pygame.Rect(18, 11, 510, 29), label, manager, container=self, object_id="#field_label")
-        self.choices = UISelectionList(pygame.Rect(18, 48, 510, 190), list(saves), manager, container=self,
+        self.pending_delete = None
+        self.heading = UILabel(pygame.Rect(18, 11, 510, 29), "", manager, container=self, object_id="#field_label")
+        self.choices = UISelectionList(pygame.Rect(18, 48, 510, 190), [], manager, container=self,
                                        allow_multi_select=False, allow_double_clicks=False)
+        self.question = UITextBox("", pygame.Rect(18, 48, 510, 190), manager, container=self)
+        self.question.hide()
         self.detail = UILabel(pygame.Rect(18, 246, 510, 30), "", manager, container=self, object_id="#field_label")
+        self.delete = UIButton(pygame.Rect(18, 302, 118, 36), "删除存档", manager, container=self, object_id="#delete")
         self.cancel = UIButton(pygame.Rect(304, 302, 100, 36), "取消", manager, container=self)
         self.confirm = UIButton(pygame.Rect(416, 302, 112, 36), "读取", manager, container=self, object_id="#submit")
-        self.confirm.disable()
+        self.confirm_delete = UIButton(pygame.Rect(416, 302, 112, 36), "确认删除", manager, container=self, object_id="#delete")
+        self.confirm_delete.hide()
+        self.set_saves(saves)
+
+    def set_saves(self, saves):
+        self.saves = saves
+        self.choices.set_item_list(list(saves))
+        self.selection_changed()
+
+    def ask_delete(self, name, revision):
+        self.pending_delete = (name, revision)
+        self.choices.hide()
+        self.delete.disable()
+        self.confirm.hide()
+        self.confirm_delete.show()
+        self.heading.set_text("确定删除这个存档？")
+        self.question.set_text(escape(name))
+        self.question.show()
+
+    def cancel_delete(self):
+        self.pending_delete = None
+        self.confirm_delete.hide()
+        self.confirm.show()
+        self.question.hide()
+        self.choices.show()
+        self.selection_changed()
 
     def selection_changed(self):
+        if self.pending_delete is not None:
+            return
+        self.heading.set_text("选择一个存档" if self.saves else "还没有手动存档。可以先在主面板点击「存档」。")
         name = self.choices.get_single_selection()
         if name is None:
             self.detail.set_text("")
             self.confirm.disable()
+            self.delete.disable()
             return
         day, count = self.saves[name]
         self.detail.set_text("旧版 JSON 存档" if day is None else f"游戏日 {day:g}  ·  {count} 个 NPC")
         self.confirm.enable()
+        self.delete.enable()

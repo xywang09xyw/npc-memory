@@ -14,7 +14,7 @@ from npc_system import DEFAULT_NPC_IDS, NPCSystem, SaveNameConflict, trust_at
 
 
 WINDOW_SIZE = (1024, 680)
-WINDOW_TITLE = "NPC Memory | Control panel v2.3"
+WINDOW_TITLE = "NPC Memory | Control panel v2.3.1"
 PAGE_SIZE = 6
 NPC_RADIUS = 21
 BG, CARD, BORDER = "#101923", "#192634", "#314457"
@@ -198,6 +198,27 @@ class ControlPanel:
         self.error = False
         self.status = f"已保存「{name}」。"
 
+    def delete_save(self, dialog):
+        try:
+            if dialog.pending_delete is None:
+                name = dialog.choices.get_single_selection()
+                revision = self.game.save_revision(name)
+                if revision is None:
+                    raise FileNotFoundError(f"找不到存档「{name}」。")
+                dialog.ask_delete(name, revision)
+                return
+            name, revision = dialog.pending_delete
+            self.game.delete_named(name, expected_revision=revision)
+            message = f"已删除「{name}」。"
+        except (ValueError, OSError, sqlite3.Error) as exc:
+            message = str(exc)
+        dialog.cancel_delete()
+        try:
+            dialog.set_saves(self.game.list_saves())
+        except (OSError, sqlite3.Error) as exc:
+            message += f" 列表刷新失败：{exc}"
+        dialog.detail.set_text(message)
+
     def handle_save_dialog(self, dialog, event):
         if isinstance(dialog, LoadDialog) and event.type in (
             pygame_gui.UI_SELECTION_LIST_NEW_SELECTION, pygame_gui.UI_SELECTION_LIST_DROPPED_SELECTION
@@ -206,7 +227,12 @@ class ControlPanel:
         elif event.type == pygame_gui.UI_BUTTON_PRESSED:
             if event.ui_element is dialog.cancel:
                 self.close_dialog()
-            elif event.ui_element is dialog.confirm and dialog.confirm.is_enabled:
+            elif isinstance(dialog, LoadDialog) and (
+                (event.ui_element is dialog.delete and dialog.delete.is_enabled)
+                or (event.ui_element is dialog.confirm_delete and dialog.pending_delete is not None)
+            ):
+                self.delete_save(dialog)
+            elif event.ui_element is dialog.confirm and dialog.confirm.is_enabled and dialog.confirm.visible:
                 if isinstance(dialog, OverwriteDialog):
                     self.write_save(dialog.form, dialog.conflict)
                 elif isinstance(dialog, SaveDialog):
@@ -257,7 +283,12 @@ class ControlPanel:
 
     def handle_dialog(self, event):
         dialog = self.dialog
-        if event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE:
+        escape = event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE
+        if isinstance(dialog, LoadDialog) and dialog.pending_delete is not None and (
+            escape or (event.type == pygame_gui.UI_BUTTON_PRESSED and event.ui_element is dialog.cancel)
+        ):
+            dialog.cancel_delete()
+        elif escape:
             self.close_dialog()
         elif event.type == pygame_gui.UI_WINDOW_CLOSE and event.ui_element is dialog:
             self.close_dialog()

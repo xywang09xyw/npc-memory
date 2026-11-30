@@ -5,6 +5,7 @@ import math
 import unicodedata
 from contextlib import closing
 from decimal import Decimal, InvalidOperation
+from hashlib import sha256
 from itertools import count
 from pathlib import Path
 from string import ascii_uppercase
@@ -391,12 +392,35 @@ class NPCSystem:
             self._apply_checkpoint_profile(npc_id, epsilon, positive_half_life, negative_half_life)
             self._save_checkpoint(_CURRENT_SELECTION)
 
-    def _legacy_file(self):
+    def _legacy_file(self, *, include_deleted=False):
         if self.db_path != ":memory:":
             path = Path(self.db_path).with_name("npc_save.json")
             if path.is_file():
-                return path
+                if include_deleted:
+                    return path
+                hidden = self._last_deletion(LEGACY_SAVE_NAME).get("json_sha256")
+                if hidden is None or sha256(path.read_bytes()).hexdigest() != hidden:
+                    return path
         return None
+
+    def _last_deletion(self, name):
+        row = self.db.execute(
+            """SELECT details FROM operation_log
+               WHERE action='delete_save' AND json_extract(details, '$.save_name')=?
+               ORDER BY id DESC LIMIT 1""", (name,),
+        ).fetchone()
+        return json.loads(row[0]) if row else {}
+
+    def save_revision(self, name):
+        """Return a confirmation version that stays unique if a deleted name is reused."""
+        name = save_name(name)
+        slot = checkpoint_slot(name)
+        row = self.db.execute("SELECT revision FROM worlds WHERE slot=?", (slot,)).fetchone()
+        if row is None and (slot != "saved" or self._legacy_file() is None):
+            return None
+        # JSON occupies revision zero. A recreated name starts after its previous deletion.
+        offset = self._last_deletion(name).get("revision", -1) + 1
+        return (row[0] if row else 0) + offset
 
     def list_saves(self):
         """Map display names to (game day, active NPC count); both are unknown for unimported JSON."""
@@ -416,11 +440,7 @@ class NPCSystem:
         """Create a named snapshot, or replace exactly the revision the user confirmed."""
         name = save_name(name)
         with transaction(self.db):
-            slot = checkpoint_slot(name)
-            row = self.db.execute("SELECT revision FROM worlds WHERE slot=?", (slot,)).fetchone()
-            revision = row[0] if row else None
-            if revision is None and slot == "saved" and self._legacy_file() is not None:
-                revision = 0
+            revision = self.save_revision(name)
             if revision != expected_revision:
                 if revision is None:
                     raise ValueError("原存档已不存在，请重新保存。")
@@ -429,6 +449,22 @@ class NPCSystem:
                 self._apply_checkpoint_profile(*profile_update)
             self._save_checkpoint(_CURRENT_SELECTION, name)
         return name
+
+    def delete_named(self, name, *, expected_revision):
+        name = save_name(name)
+        with transaction(self.db):
+            revision = self.save_revision(name)
+            if revision is None:
+                raise FileNotFoundError(f"找不到存档「{name}」。")
+            if revision != expected_revision:
+                raise ValueError("这个存档已更改，请重新选择后再删除。")
+            self.db.execute("DELETE FROM worlds WHERE slot=?", (checkpoint_slot(name),))
+            details = {"save_name": name, "revision": revision}
+            if name == LEGACY_SAVE_NAME:
+                source = self._legacy_file(include_deleted=True)
+                if source is not None:
+                    details["json_sha256"] = sha256(source.read_bytes()).hexdigest()
+            self._log("delete_save", in_timeline=False, **details)
 
     def load_named(self, name):
         name = save_name(name)
