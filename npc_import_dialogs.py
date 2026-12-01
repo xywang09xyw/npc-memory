@@ -22,15 +22,15 @@ def centered(manager, size):
 
 class ImportMenu(UIWindow):
     def __init__(self, manager):
-        super().__init__(centered(manager, (404, 166)), manager, window_display_title="导入 NPC")
+        super().__init__(centered(manager, (404, 166)), manager, window_display_title="Import NPCs")
         self.set_blocking(True)
-        self.manual = UIButton(pygame.Rect(20, 32, 153, 45), "手动导入", manager, container=self)
-        self.file = UIButton(pygame.Rect(188, 32, 178, 45), "从 Excel 文件导入", manager, container=self)
+        self.manual = UIButton(pygame.Rect(20, 32, 153, 45), "Enter manually", manager, container=self)
+        self.file = UIButton(pygame.Rect(188, 32, 178, 45), "Import from Excel", manager, container=self)
 
 
 class ProfileDialog(UIWindow):
     def __init__(self, manager, name=None, record=None):
-        title = "手动导入 NPC" if name is None else "编辑 NPC 参数"
+        title = "Add NPC" if name is None else "Edit NPC profile"
         super().__init__(centered(manager, (490, 372)), manager, window_display_title=title)
         self.set_blocking(True)
         self.npc_id = name
@@ -42,51 +42,64 @@ class ProfileDialog(UIWindow):
             UILabel(pygame.Rect(x, y, width, 23), label, manager, container=self, object_id="#field_label")
             return UITextEntryLine(pygame.Rect(x, y + 25, width, 34), manager, container=self, initial_text=value)
 
-        self.name = field(18, 10, 435, "姓名", name or "")
-        self.positive = field(18, 82, 209, "正半衰期（游戏日）", str(positive))
-        self.negative = field(243, 82, 210, "负半衰期（游戏日）", str(negative))
-        self.epsilon = field(18, 154, 210, "人格小量 ε（−1 至 +1）", f"+{epsilon}" if epsilon > 0 else str(epsilon))
+        self.name = field(18, 10, 435, "Name", name or "")
+        self.positive = field(18, 82, 209, "Positive half-life (days)", str(positive))
+        self.negative = field(243, 82, 210, "Negative half-life (days)", str(negative))
+        self.epsilon = field(18, 154, 210, "Personality ε (−1 to +1)", f"+{epsilon}" if epsilon > 0 else str(epsilon))
         self.feedback = UILabel(pygame.Rect(18, 222, 435, 26), "", manager, container=self, object_id="#field_error")
-        self.confirm = UIButton(pygame.Rect(18, 265, 126, 35), "确认导入" if name is None else "更新参数",
+        self.confirm = UIButton(pygame.Rect(18, 265, 126, 35), "Add NPC" if name is None else "Update profile",
                                 manager, container=self, object_id="#submit")
         self.save = None
         if name is not None:
             self.name.disable()
-            self.save = UIButton(pygame.Rect(154, 265, 146, 35), "更新并存档", manager, container=self)
-        self.cancel = UIButton(pygame.Rect(353, 265, 100, 35), "取消", manager, container=self)
+            self.save = UIButton(pygame.Rect(154, 265, 146, 35), "Update and save", manager, container=self)
+        self.cancel = UIButton(pygame.Rect(353, 265, 100, 35), "Cancel", manager, container=self)
         manager.set_focus_set(self.name if name is None else self.epsilon)
         self.check_epsilon()
 
     def check_epsilon(self):
         try:
             epsilon_value(self.epsilon.get_text())
-        except ValueError:
-            self.feedback.set_text("人格小量须为 −1 到 +1 之间的数值（含两端）。")
+        except ValueError as exc:
+            self.feedback.set_text(str(exc))
         else:
             self.feedback.set_text("")
 
     def read_profile(self):
         name = self.name.get_text().strip()
         if not valid_name(name):
-            raise ValueError("请输入非空的单行姓名。")
+            raise ValueError("Enter a nonempty, single-line name.")
         halves = []
-        for field, label in ((self.positive, "正半衰期"), (self.negative, "负半衰期")):
-            try:
-                halves.append(number(field.get_text(), label, positive=True))
-            except ValueError:
-                raise ValueError(f"{label}须为大于 0 的有限数值。") from None
-        try:
-            epsilon = epsilon_value(self.epsilon.get_text())
-        except ValueError:
-            raise ValueError("人格小量须为 −1 到 +1 之间的数值（含两端）。") from None
+        for field, label in ((self.positive, "Positive half-life"), (self.negative, "Negative half-life")):
+            halves.append(number(field.get_text(), label, positive=True))
+        epsilon = epsilon_value(self.epsilon.get_text())
         return name, epsilon, *halves
+
+
+class CustomTrustDialog(UIWindow):
+    def __init__(self, manager, npc_id):
+        super().__init__(centered(manager, (480, 301)), manager, window_display_title="Custom trust input")
+        self.set_blocking(True)
+        self.npc_id = npc_id
+        UILabel(pygame.Rect(18, 9, 434, 25), f"Adjust trust for {npc_id}", manager, container=self,
+                object_id="#field_label")
+        UILabel(pygame.Rect(18, 42, 434, 24), "Signed input (−1 to +1, inclusive)", manager, container=self,
+                object_id="#field_label")
+        self.value = UITextEntryLine(pygame.Rect(18, 73, 434, 36), manager, container=self,
+                                     placeholder_text="e.g. -0.25")
+        UILabel(pygame.Rect(18, 114, 434, 24), "Updates trust without triggering an NPC response.",
+                manager, container=self, object_id="#field_label")
+        self.feedback = UILabel(pygame.Rect(18, 143, 434, 27), "", manager, container=self, object_id="#field_error")
+        self.cancel = UIButton(pygame.Rect(213, 201, 104, 35), "Cancel", manager, container=self)
+        self.apply = UIButton(pygame.Rect(328, 201, 124, 35), "Apply", manager, container=self, object_id="#submit")
+        manager.set_focus_set(self.value)
 
 
 class ImportReport(UIWindow):
     PER_PAGE = 12
 
     def __init__(self, manager, message):
-        super().__init__(centered(manager, (690, 418)), manager, window_display_title="Excel 导入错误")
+        super().__init__(centered(manager, (690, 418)), manager, window_display_title="Excel import errors")
         self.set_blocking(True)
         inner = self.get_container().get_rect()
         lines = message.splitlines()
@@ -95,10 +108,10 @@ class ImportReport(UIWindow):
         self.report = UITextBox("", pygame.Rect(14, 12, inner.w - 28, inner.h - 78), manager, container=self)
         self.previous = self.next_page = None
         if self.pages > 1:
-            self.previous = UIButton(pygame.Rect(14, inner.h - 51, 85, 34), "上一页", manager, container=self)
-            self.next_page = UIButton(pygame.Rect(107, inner.h - 51, 85, 34), "下一页", manager, container=self)
-        self.retry = UIButton(pygame.Rect(inner.w - 268, inner.h - 51, 141, 34), "重新选择文件", manager, container=self)
-        self.close_button = UIButton(pygame.Rect(inner.w - 114, inner.h - 51, 100, 34), "关闭", manager, container=self)
+            self.previous = UIButton(pygame.Rect(14, inner.h - 51, 85, 34), "Previous", manager, container=self)
+            self.next_page = UIButton(pygame.Rect(107, inner.h - 51, 85, 34), "Next", manager, container=self)
+        self.retry = UIButton(pygame.Rect(inner.w - 268, inner.h - 51, 141, 34), "Choose another file", manager, container=self)
+        self.close_button = UIButton(pygame.Rect(inner.w - 114, inner.h - 51, 100, 34), "Close", manager, container=self)
         self.show_page(0)
 
     def show_page(self, index):
@@ -106,7 +119,7 @@ class ImportReport(UIWindow):
         start = self.page * self.PER_PAGE
         lines = list(self.heading)
         if self.pages > 1:
-            lines.append(f"共 {len(self.issues)} 处问题 · 第 {self.page + 1} / {self.pages} 页")
+            lines.append(f"{len(self.issues)} issues · Page {self.page + 1} of {self.pages}")
             for button, available in ((self.previous, self.page > 0), (self.next_page, self.page + 1 < self.pages)):
                 if available:
                     button.enable()
@@ -168,7 +181,7 @@ def choose_excel_file(manager, directory):
             try:
                 root.withdraw()
                 root.attributes("-topmost", True)
-                path = filedialog.askopenfilename(parent=root, title="选择 NPC 的 Excel 文件",
+                path = filedialog.askopenfilename(parent=root, title="Choose an Excel roster",
                         initialdir=str(directory), filetypes=[("Excel", "*.xlsx *.xls *.XLSX *.XLS")])
                 return Path(path) if path else None
             finally:
@@ -177,12 +190,12 @@ def choose_excel_file(manager, directory):
             pass
 
     dialog = pygame_gui.windows.UIFileDialog(centered(manager, (704, 500)), manager,
-            window_title="选择 NPC 的 Excel 文件", initial_file_path=str(directory),
+            window_title="Choose an Excel roster", initial_file_path=str(directory),
             allow_existing_files_only=True, allow_picking_directories=False,
             allowed_suffixes={".xlsx", ".xls", ".XLSX", ".XLS"})
     dialog.delete_button.hide()
-    dialog.ok_button.set_text("打开")
+    dialog.ok_button.set_text("Open")
     dialog.ok_button.disable()
-    dialog.cancel_button.set_text("取消")
+    dialog.cancel_button.set_text("Cancel")
     dialog.set_blocking(True)
     return dialog

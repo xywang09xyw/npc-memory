@@ -8,7 +8,7 @@ from pathlib import Path
 
 DB_PATH = Path(__file__).resolve().with_name("npc_memory.sqlite3")
 APPLICATION_ID = 0x4E50434D  # NPCM
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 6
 INITIAL_REACTION = "No interaction yet."
 DEFAULT_PROFILE = (0.0, 8.0, 4.0)  # epsilon, positive and negative half-lives in days
 
@@ -24,6 +24,18 @@ V2_NPC_COLUMNS = (
     "trust_day REAL NOT NULL DEFAULT 0 CHECK (trust_day >= 0)",
     "last_response REAL DEFAULT NULL",
     "last_recall REAL NOT NULL DEFAULT 0",
+)
+V4_NPC_COLUMNS = (
+    "secured INTEGER NOT NULL DEFAULT 0 CHECK (secured IN (0, 1))",
+    "hurt_count INTEGER NOT NULL DEFAULT 0 CHECK (typeof(hurt_count) = 'integer' AND hurt_count >= 0)",
+)
+V5_NPC_COLUMNS = ("favor_done INTEGER NOT NULL DEFAULT 0 CHECK (favor_done IN (0, 1))",)
+V6_NPC_COLUMNS = (
+    "favor_done_day REAL CHECK (favor_done_day >= 0)",
+    "rescued_day REAL CHECK (rescued_day >= 0)",
+)
+NPC_COLUMNS = V1_NPC_COLUMNS + tuple(
+    column.split()[0] for column in V2_NPC_COLUMNS + V4_NPC_COLUMNS + V5_NPC_COLUMNS + V6_NPC_COLUMNS
 )
 
 V1_SCHEMA = (
@@ -84,7 +96,39 @@ MIGRATE_V2 = (
     "DROP TABLE worlds",
     "ALTER TABLE worlds_v3 RENAME TO worlds",
 )
-SCHEMA = (WORLD_SCHEMA.format(table="worlds"), *V1_SCHEMA[1:], *MIGRATE_V1)
+MIGRATE_V3 = tuple(f"ALTER TABLE npcs ADD COLUMN {column}" for column in V4_NPC_COLUMNS)
+MIGRATE_V4 = tuple(f"ALTER TABLE npcs ADD COLUMN {column}" for column in V5_NPC_COLUMNS)
+MIGRATE_V5 = tuple(f"ALTER TABLE npcs ADD COLUMN {column}" for column in V6_NPC_COLUMNS)
+UPGRADES = {1: MIGRATE_V1, 2: MIGRATE_V2, 3: MIGRATE_V3, 4: MIGRATE_V4, 5: MIGRATE_V5}
+SCHEMA = (WORLD_SCHEMA.format(table="worlds"), *V1_SCHEMA[1:], *MIGRATE_V1, *MIGRATE_V3, *MIGRATE_V4, *MIGRATE_V5)
+
+
+def _restore_aid_dates(db, slot, game_day):
+    """Recover the dates of completed goals in snapshots written before version 6."""
+    # Before favor_done existed, Help meant rescue and Secure meant shelter.
+    # When a legacy save has no dated evidence, keep a completed goal closed
+    # through the last known interaction (or the saved clock if it is undated).
+    db.execute("""
+        WITH aid AS (
+            SELECT npc_id,
+                MAX(CASE WHEN action='help' AND json_type(details, '$.favor_done') IS NOT NULL
+                         THEN game_day END) AS favor_day,
+                MAX(CASE WHEN action='rescue'
+                           OR (action='help' AND json_type(details, '$.favor_done') IS NULL)
+                           OR (action='secure' AND json_type(details, '$.favor_done') IS NOT NULL)
+                         THEN game_day END) AS rescue_day
+            FROM events
+            WHERE slot=? AND action IN ('help','rescue','secure')
+              AND json_valid(details) AND COALESCE(json_extract(details, '$.g'), 1) > 0
+            GROUP BY npc_id
+        )
+        UPDATE npcs SET
+            favor_done_day=CASE WHEN favor_done THEN COALESCE(
+                (SELECT favor_day FROM aid WHERE aid.npc_id=npcs.npc_id), last_interaction_day, ?) END,
+            rescued_day=CASE WHEN rescued THEN COALESCE(
+                (SELECT rescue_day FROM aid WHERE aid.npc_id=npcs.npc_id), last_interaction_day, ?) END
+        WHERE slot=? AND (favor_done OR rescued)
+    """, (slot, game_day, game_day, slot))
 
 
 @contextmanager
@@ -120,9 +164,10 @@ def connect(path, *, readonly=False):
             app = db.execute("PRAGMA application_id").fetchone()[0]
             if (app, version) == (APPLICATION_ID, SCHEMA_VERSION):
                 statements = ()
-            elif app == APPLICATION_ID and version in (1, 2):
-                upgrade = MIGRATE_V1 + MIGRATE_V2 if version == 1 else MIGRATE_V2
-                statements = () if readonly else upgrade
+            elif app == APPLICATION_ID and version in UPGRADES:
+                statements = () if readonly else tuple(
+                    sql for old_version in range(version, SCHEMA_VERSION) for sql in UPGRADES[old_version]
+                )
             else:
                 occupied = db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
                 if readonly or occupied or version or app:
@@ -131,6 +176,9 @@ def connect(path, *, readonly=False):
             if statements:
                 for statement in statements:
                     db.execute(statement)
+                if app == APPLICATION_ID and version < 6:
+                    for slot, day in db.execute("SELECT slot,game_day FROM worlds"):
+                        _restore_aid_dates(db, slot, day)
                 if db.execute("PRAGMA foreign_key_check").fetchone() is not None:
                     raise sqlite3.IntegrityError("Existing NPC database contains a broken reference.")
                 db.execute(f"PRAGMA application_id = {APPLICATION_ID}")
@@ -169,12 +217,17 @@ def replace_slot(db, slot, snapshot):
         if rows:
             placeholders = ",".join("?" for _ in range(1 + len(rows[0])))
             target = table
-            if table == "npcs" and len(rows[0]) + 1 == len(V1_NPC_COLUMNS):
-                target = f"npcs ({', '.join(V1_NPC_COLUMNS)})"
+            if table == "npcs":
+                # Old external snapshots omit the newer columns and receive their defaults.
+                columns = NPC_COLUMNS[:1 + len(rows[0])]
+                target = f"npcs ({', '.join(columns)})"
             db.executemany(
                 f"INSERT INTO {target} VALUES ({placeholders})",
                 ((slot, *row) for row in rows),
             )
+    # The saved row omits slot, so its length is the index of its last column.
+    if snapshot["npcs"] and len(snapshot["npcs"][0]) < NPC_COLUMNS.index("rescued_day"):
+        _restore_aid_dates(db, slot, snapshot["worlds"][0][0])
 
 
 def _unique_keys(pairs):

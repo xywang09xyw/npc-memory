@@ -20,23 +20,43 @@ from npc_storage import (
 DEFAULT_NPC_IDS = ("A", "B", "C")
 DEFAULT_SAVE_PATH = DB_PATH
 LEGACY_SAVE_NAME = "旧版存档"
+LEGACY_SAVE_LABEL = "Legacy save"
 _CURRENT_SELECTION = object()
-HELP_TO_SAFETY = 0.72
+HELP_TO_SAFETY = 0.90
 TAKE_ORDINARY_ITEM = 0.20
+ACTION_VALUES = {"help": 0.10, "secure": HELP_TO_SAFETY, "take": -TAKE_ORDINARY_ITEM, "hurt": -0.72}
+AID_DATE_FIELDS = {"help": "favor_done_day", "secure": "rescued_day"}
+# Minimum remaining negative trust for old harm to be mentioned during a helpful act.
+WARINESS_IN_DIALOGUE = 0.10
+
+
+def display_save_name(name):
+    return LEGACY_SAVE_LABEL if name == LEGACY_SAVE_NAME else name
+
+
+def save_choices(saves):
+    """Map English list labels back to stored names, including a pre-existing save named 'Legacy save'."""
+    choices = {name: name for name in saves if name != LEGACY_SAVE_NAME}
+    if LEGACY_SAVE_NAME in saves:
+        label = LEGACY_SAVE_LABEL
+        while label in choices:
+            label += " (legacy)"
+        choices[label] = LEGACY_SAVE_NAME
+    return dict(sorted(choices.items(), key=lambda item: item[0].casefold()))
 
 
 class SaveNameConflict(ValueError):
     def __init__(self, name, revision):
         self.name = name
         self.revision = revision
-        super().__init__(f"已有名为「{name}」的存档。")
+        super().__init__(f'A save named "{display_save_name(name)}" already exists.')
 
 
 def save_name(value):
     if not isinstance(value, str) or not value.strip():
-        raise ValueError("请输入存档名称。")
+        raise ValueError("Enter a save name.")
     if any(unicodedata.category(c) in ("Cc", "Zl", "Zp") for c in value):
-        raise ValueError("存档名称须为单行文字。")
+        raise ValueError("Use a single line for the save name.")
     return unicodedata.normalize("NFC", value.strip())
 
 
@@ -60,18 +80,22 @@ def number(value, label, *, positive=False):
     return result
 
 
-def epsilon_value(value):
+def signed_unit_value(value, label):
     if isinstance(value, str):
         try:
             value = Decimal(unicodedata.normalize("NFKC", value).replace("−", "-"))
         except InvalidOperation:
-            raise ValueError("Personality ε must be a number between -1 and +1.") from None
-    result = number(value, "Personality ε")
+            raise ValueError(f"{label} must be a number between -1 and +1.") from None
+    result = number(value, label)
     if not -1 <= value <= 1:
-        raise ValueError("Personality ε must be between -1 and +1 (inclusive).")
+        raise ValueError(f"{label} must be between -1 and +1 (inclusive).")
     if result == 0 and value != 0:
-        raise ValueError("Personality ε is too small to store. Enter 0 or a larger magnitude.")
+        raise ValueError(f"{label} is too small to store. Enter 0 or a larger magnitude.")
     return result or 0.0
+
+
+def epsilon_value(value):
+    return signed_unit_value(value, "Personality ε")
 
 
 def profile(epsilon, positive_half_life, negative_half_life):
@@ -93,26 +117,26 @@ def excel_profiles(sheet, rows, existing_names):
     for row, (name, positive, negative, epsilon) in rows:
         previous_issues = len(issues)
         if not valid_name(name):
-            issues.append(f"第 {row} 行 A 列（姓名）需要非空的单行文本。")
+            issues.append(f"Row {row}, column A (name) must contain a nonempty, single-line name.")
         else:
             name = name.strip()
             if name in first_seen:
-                issues.append(f"第 {row} 行 A 列（姓名）「{name}」与第 {first_seen[name]} 行重复。")
+                issues.append(f'Row {row}, column A (name) duplicates "{name}" from row {first_seen[name]}.')
             elif name in existing_names:
-                issues.append(f"第 {row} 行 A 列（姓名）名单中已有「{name}」。")
+                issues.append(f'Row {row}, column A (name) already exists in the roster: "{name}".')
             first_seen.setdefault(name, row)
         normalized = {}
-        for col, label, value in (("B", "正半衰期", positive), ("C", "负半衰期", negative),
-                                  ("D", "人格小量", epsilon)):
-            cell = f"第 {row} 行 {col} 列（{label}）"
+        for col, label, value in (("B", "positive half-life", positive), ("C", "negative half-life", negative),
+                                  ("D", "personality", epsilon)):
+            cell = f"Row {row}, column {col} ({label})"
             if type(value) not in (int, float):
-                issues.append(f"{cell}需要数值。请检查空白、文本、日期或公式结果。")
+                issues.append(f"{cell} needs a numeric cell or a numeric formula result.")
                 continue
             try:
                 normalized[col] = epsilon_value(value) if col == "D" else number(value, label, positive=True)
             except ValueError:
-                rule = "须在 -1 到 +1 之间（含两端）" if col == "D" else "须为大于 0 的有限数值"
-                issues.append(f"{cell}{rule}。")
+                rule = "between -1 and +1 inclusive" if col == "D" else "a finite number greater than zero"
+                issues.append(f"{cell} must be {rule}.")
         if len(issues) == previous_issues:
             profiles.append((name, (normalized["D"], normalized["B"], normalized["C"])))
     if issues:
@@ -128,23 +152,53 @@ def trust_at(record, day):
     )
 
 
-def interaction_dialogue(action, helped, takes, recall, response):
-    if action == "help":
-        if helped:
-            return "I'm already safe."
-        if recall < 0:
-            return "Thank you for helping. I still remember what you took."
-        if takes:
-            return "Thank you for helping. Please return what you took."
-        return "Thank you for saving me. I will remember your help."
-    if takes >= 3:
+def aid_done_at(record, action, day):
+    field = AID_DATE_FIELDS.get(action)
+    return field is not None and record[field] == day
+
+
+def interaction_dialogue(action, record, recall, response, wariness, *, already_done=None):
+    if already_done is None:
+        already_done = (action == "help" and record["favor_done"]) or (action == "secure" and record["rescued"])
+    if already_done:
+        return "You've already helped me with that." if action == "help" else "I'm already out of danger."
+    if action in ("help", "secure"):
+        thanks = "thank you for picking up my wrench" if action == "help" else "thank you for saving my life"
+        if wariness >= WARINESS_IN_DIALOGUE:
+            if record["hurt_count"]:
+                if action == "secure":
+                    return "You saved my life. Thank you. I'm still afraid you'll hurt me again."
+                return "I remember you hurt me. Thanks for picking up my wrench. You can leave it there."
+            if record["take_count"]:
+                if recall < 0 or response <= 0:
+                    return f"I haven't forgotten what you took. Still, {thanks}."
+                return f"I remember what you took, but {thanks}."
+            if response <= 0 or recall < 0:
+                return f"I'm still wary of you, but {thanks}."
+        if action == "help":
+            return "Thanks for lending me a hand again." if record["favor_done"] else "Thanks for picking up my wrench."
+        return "You saved my life again. Thank you." if record["rescued"] else "You saved my life. Thank you."
+
+    # A secured shelter in an older save is still a genuine past kindness.
+    helped_before = record["favor_done"] or record["rescued"] or record["secured"]
+    if action == "hurt":
+        if record["hurt_count"]:
+            return "You've hurt me again. Stay away from me."
+        if record["rescued"]:
+            return "You saved my life before. Why did you hurt me?"
+        if helped_before:
+            return "You helped me before. Why did you hurt me?"
+        return "That hurt. Please stop."
+    if record["take_count"] >= 2:
         return "Stop taking my things! I will call the guards."
-    if takes == 2:
+    if record["take_count"] == 1:
         return "I already asked you to stop. Return those items."
-    if recall > 0 and response > 0:
+    if helped_before and recall > 0 and response > 0:
         return "I remember your help. Just put that back, please."
-    if helped and response > 0:
+    if helped_before and response > 0:
         return "You helped me. Please return that; I will let this pass."
+    if response > 0:
+        return "I trust you. Please put that back."
     return "That is mine. Put it back."
 
 
@@ -182,6 +236,8 @@ class NPCSystem:
             del record["slot"], record["position"], record["active"]
             extra = json.loads(record.pop("extra_json"))
             record["rescued"] = bool(record["rescued"])
+            record["secured"] = bool(record["secured"])
+            record["favor_done"] = bool(record["favor_done"])
             result[name] = {**extra, **record}
         return result
 
@@ -305,20 +361,38 @@ class NPCSystem:
             self._log("advance", from_day=before, days=days)
         return after
 
-    def handle_event(self, npc_id, action):
+    def handle_event(self, npc_id, action, value=None):
         if action == "rescue":
-            action = "help"
-        if action not in ("help", "take"):
+            action = "secure"
+        if action == "custom":
+            impact = signed_unit_value(value, "Trust input")
+        elif action not in ACTION_VALUES:
             raise ValueError(f"Unknown action: {action}")
+        elif value is not None:
+            raise ValueError("Only Custom accepts a trust input.")
+        else:
+            impact = ACTION_VALUES[action]
         with transaction(self.db):
             rec = self._require(npc_id)
-            epsilon = epsilon_value(rec["epsilon"])
             day = self.game_day
             positive, negative = trust_at(rec, day)
             wariness = abs(negative)
-            gratitude = HELP_TO_SAFETY if action == "help" and not rec["rescued"] else 0.0
-            harm = TAKE_ORDINARY_ITEM if action == "take" else 0.0
+            already_done = aid_done_at(rec, action, day)
+            if already_done:
+                impact = 0.0
+            gratitude, harm = max(0.0, impact), max(0.0, -impact)
+            new_positive = (positive + gratitude) / (1 + gratitude)
+            new_negative = (negative - harm) / (1 + harm)
+            self.db.execute(
+                "UPDATE npcs SET positive_trust=?, negative_trust=?, trust_day=? WHERE slot='live' AND npc_id=?",
+                (new_positive, new_negative, day, npc_id),
+            )
+            if action == "custom":
+                self._log("custom", npc_id, value=impact, g=gratitude, h=harm,
+                          positive_trust=new_positive, negative_trust=new_negative)
+                return None
 
+            epsilon = epsilon_value(rec["epsilon"])
             recall = 0.0
             if epsilon > 0 and harm > 0:
                 recall = epsilon * positive
@@ -327,19 +401,22 @@ class NPCSystem:
             r = positive + gratitude + max(recall, 0.0)
             s = wariness + harm + max(-recall, 0.0)
             response = 2 * (r - s) / (r + s + 2)
-            # Personality changes this response. Only the event changes stored trust.
-            new_positive = (positive + gratitude) / (1 + gratitude)
-            new_negative = (negative - harm) / (1 + harm)
             takes = rec["take_count"] + int(action == "take")
-            helped = rec["rescued"] or action == "help"
-            reaction = interaction_dialogue(action, rec["rescued"], takes, recall, response)
+            hurts = rec["hurt_count"] + int(action == "hurt")
+            favor_day = day if action == "help" else rec["favor_done_day"]
+            rescue_day = day if action == "secure" else rec["rescued_day"]
+            if action == "hurt":
+                rescue_day = None
+            favor_done, rescued = favor_day is not None, rescue_day is not None
+            reaction = interaction_dialogue(action, rec, recall, response, wariness, already_done=already_done)
             self.db.execute(
-                """UPDATE npcs SET rescued=?, take_count=?, last_reaction=?, last_interaction_day=?,
-                   positive_trust=?, negative_trust=?, trust_day=?, last_response=?, last_recall=?
+                """UPDATE npcs SET rescued=?, favor_done=?, rescued_day=?, favor_done_day=?,
+                   take_count=?, hurt_count=?, last_reaction=?, last_interaction_day=?, last_response=?, last_recall=?
                    WHERE slot='live' AND npc_id=?""",
-                (helped, takes, reaction, day, new_positive, new_negative, day, response, recall, npc_id),
+                (rescued, favor_done, rescue_day, favor_day, takes, hurts, reaction, day, response, recall, npc_id),
             )
-            self._log(action, npc_id, rescued=bool(helped), take_count=takes, reaction=reaction,
+            self._log(action, npc_id, rescued=rescued, favor_done=favor_done, secured=bool(rec["secured"]),
+                      take_count=takes, hurt_count=hurts, reaction=reaction,
                       g=gratitude, h=harm, recall=recall, response=response,
                       positive_trust=new_positive, negative_trust=new_negative)
         return reaction
@@ -348,7 +425,8 @@ class NPCSystem:
         """Clear interaction state while retaining the clock, profiles and event history."""
         with transaction(self.db):
             self.db.execute(
-                """UPDATE npcs SET rescued=0, take_count=0, last_reaction=?, last_interaction_day=NULL,
+                """UPDATE npcs SET rescued=0, secured=0, favor_done=0, rescued_day=NULL, favor_done_day=NULL,
+                   take_count=0, hurt_count=0, last_reaction=?, last_interaction_day=NULL,
                    positive_trust=0, negative_trust=0, trust_day=?, last_response=NULL, last_recall=0
                    WHERE slot='live' AND active=1""", (INITIAL_REACTION, self.game_day),
             )
@@ -380,7 +458,7 @@ class NPCSystem:
 
     def _apply_checkpoint_profile(self, npc_id, epsilon, positive_half_life, negative_half_life):
         if self.selected_id != npc_id:
-            raise ValueError("选中的 NPC 已改变，请重新选择角色。")
+            raise ValueError("The selected NPC has changed. Select the character again.")
         values = profile(epsilon, positive_half_life, negative_half_life)
         current = self._require(npc_id)
         if values != (current["epsilon"], current["positive_half_life"], current["negative_half_life"]):
@@ -443,7 +521,7 @@ class NPCSystem:
             revision = self.save_revision(name)
             if revision != expected_revision:
                 if revision is None:
-                    raise ValueError("原存档已不存在，请重新保存。")
+                    raise ValueError("This save no longer exists. Save again.")
                 raise SaveNameConflict(name, revision)
             if profile_update is not None:
                 self._apply_checkpoint_profile(*profile_update)
@@ -455,9 +533,9 @@ class NPCSystem:
         with transaction(self.db):
             revision = self.save_revision(name)
             if revision is None:
-                raise FileNotFoundError(f"找不到存档「{name}」。")
+                raise FileNotFoundError(f'Save not found: "{display_save_name(name)}".')
             if revision != expected_revision:
-                raise ValueError("这个存档已更改，请重新选择后再删除。")
+                raise ValueError("This save has changed. Select it again before deleting.")
             self.db.execute("DELETE FROM worlds WHERE slot=?", (checkpoint_slot(name),))
             details = {"save_name": name, "revision": revision}
             if name == LEGACY_SAVE_NAME:
@@ -475,7 +553,7 @@ class NPCSystem:
             except FileNotFoundError:
                 legacy = self._legacy_file() if slot == "saved" else None
                 if legacy is None:
-                    raise FileNotFoundError(f"找不到存档「{name}」。") from None
+                    raise FileNotFoundError(f'Save not found: "{display_save_name(name)}".') from None
                 data = read_legacy(legacy)
                 replace_slot(self.db, slot, data)
             return self._restore(data, name)

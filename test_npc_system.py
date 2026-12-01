@@ -9,7 +9,10 @@ from xml.etree import ElementTree
 from zipfile import ZipFile
 
 from npc_excel import ExcelImportError
-from npc_storage import APPLICATION_ID, DEFAULT_PROFILE, MIGRATE_V1, SCHEMA_VERSION, V1_SCHEMA, read_slot
+from npc_storage import (
+    APPLICATION_ID, DEFAULT_PROFILE, MIGRATE_V1, MIGRATE_V2, MIGRATE_V3, MIGRATE_V4,
+    SCHEMA_VERSION, V1_SCHEMA, read_slot,
+)
 from npc_system import DEFAULT_NPC_IDS, LEGACY_SAVE_NAME, NPCSystem, SaveNameConflict, trust_at
 
 
@@ -173,6 +176,9 @@ class ControlPanelTests(unittest.TestCase):
         self.addCleanup(standalone.close)
         name = standalone.add_npc()
         standalone.handle_event(name, "rescue")
+        self.assertTrue(standalone.records[name]["rescued"])
+        self.assertFalse(standalone.records[name]["favor_done"])
+        self.assertEqual(standalone.recent_events(1)[0]["action"], "secure")
         standalone.save(self.path, name)
         other = NPCSystem(db_path=":memory:")
         self.addCleanup(other.close)
@@ -195,12 +201,14 @@ class ControlPanelTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             game.handle_event("A", "take")
         self.assertEqual(game.load(), "A")
-        self.assertTrue(game.records["A"]["rescued"])
+        self.assertTrue(game.records["A"]["favor_done"])
+        self.assertFalse(game.records["A"]["rescued"])
         for name in DEFAULT_NPC_IDS:
             game.delete_npc(name)
         game.save()
         game.add_npc("A", -1, 8, 4)
         self.assertEqual(game.records["A"]["positive_trust"], 0)
+        self.assertFalse(game.records["A"]["favor_done"])
         self.assertFalse(game.records["A"]["rescued"])
         self.assertEqual(game.recent_events(1)[0]["action"], "add")
         game.load()
@@ -210,9 +218,292 @@ class ControlPanelTests(unittest.TestCase):
         game.close()
         self.assertEqual(self.open().records, {})
 
+    def test_take_then_help_remembers_the_take_and_thanks_for_the_current_help(self):
+        game = self.open()
+        for name, epsilon in (("A", -1), ("B", 1), ("C", 0)):
+            with self.subTest(epsilon=epsilon):
+                game.update_profile(name, epsilon, 8, 4)
+                game.handle_event(name, "take")
+                line = game.handle_event(name, "help")
+                words = line.lower()
+                self.assertIn("took", words)
+                self.assertIn("thank", words)
+                self.assertLess(words.index("took"), words.rindex("thank"))
+                self.assertNotIn("return", words)
+                self.assertEqual(game.records[name]["last_reaction"], line)
+                event = game.recent_events(1)[0]
+                self.assertEqual((event["action"], json.loads(event["details"])["reaction"]), ("help", line))
+
+    def test_secure_and_hurt_use_memory_and_restore_with_the_world(self):
+        game = self.open()
+        game.select("A")
+        self.assertIn("saved my life", game.handle_event("A", "secure"))
+        first = game.records["A"]["positive_trust"]
+        self.assertAlmostEqual(first, .9 / 1.9)
+        self.assertIn("already", game.handle_event("A", "secure"))
+        self.assertEqual(game.records["A"]["positive_trust"], first)
+        self.assertEqual(json.loads(game.recent_events(1)[0]["details"])["g"], 0)
+        self.assertIn("wrench", game.handle_event("A", "help"))
+        self.assertIn("hurt me", game.handle_event("A", "hurt"))
+        after = game.records
+        self.assertTrue(after["A"]["favor_done"])
+        self.assertFalse(after["A"]["rescued"])
+        self.assertEqual((after["A"]["hurt_count"], after["A"]["take_count"]), (1, 0))
+        self.assertAlmostEqual(after["A"]["negative_trust"], -.72 / 1.72)
+        game.save_named("After injury")
+        game.handle_event("A", "help")
+        self.assertEqual(json.loads(game.recent_events(1)[0]["details"])["g"], 0)
+        self.assertFalse(game.records["A"]["rescued"])
+        line = game.handle_event("A", "secure").lower()
+        self.assertIn("thank", line)
+        self.assertIn("afraid", line)
+        self.assertEqual(json.loads(game.recent_events(1)[0]["details"])["g"], .90)
+        game.reset()
+        self.assertFalse(game.records["A"]["favor_done"])
+        self.assertFalse(game.records["A"]["rescued"])
+        self.assertEqual(game.records["A"]["hurt_count"], 0)
+        game.close()
+        game = self.open()
+        game.load_named("After injury")
+        self.assertEqual(game.records, after)
+        self.assertIn("again", game.handle_event("A", "hurt"))
+
+    def test_small_favor_and_rescue_resolve_different_needs(self):
+        game = self.open()
+        self.assertIn("wrench", game.handle_event("A", "help"))
+        self.assertTrue(game.records["A"]["favor_done"])
+        self.assertFalse(game.records["A"]["rescued"])
+        self.assertAlmostEqual(game.records["A"]["positive_trust"], .10 / 1.10)
+        self.assertIn("already", game.handle_event("A", "help"))
+        self.assertEqual(json.loads(game.recent_events(1)[0]["details"])["g"], 0)
+        self.assertIn("saved my life", game.handle_event("A", "secure"))
+        self.assertEqual(json.loads(game.recent_events(1)[0]["details"])["g"], .90)
+        self.assertTrue(game.records["A"]["rescued"])
+        self.assertIn("already", game.handle_event("A", "secure"))
+        self.assertEqual(json.loads(game.recent_events(1)[0]["details"])["g"], 0)
+
+    def test_hurt_then_secure_expresses_gratitude_and_fear_even_with_positive_response(self):
+        game = self.open()
+        for name, epsilon in (("A", -1), ("B", 0), ("C", 1)):
+            with self.subTest(epsilon=epsilon):
+                game.update_profile(name, epsilon, 8, 4)
+                game.handle_event(name, "hurt")
+                negative = game.records[name]["negative_trust"]
+                dialogue = game.handle_event(name, "secure")
+                self.assertIn("saved my life", dialogue)
+                self.assertIn("thank", dialogue.lower())
+                self.assertIn("afraid", dialogue)
+                self.assertIn("hurt me again", dialogue)
+                rec = game.records[name]
+                self.assertEqual(rec["last_reaction"], dialogue)
+                self.assertGreater(rec["last_response"], 0)
+                self.assertEqual(rec["negative_trust"], negative)
+                self.assertAlmostEqual(rec["positive_trust"], .9 / 1.9)
+                self.assertTrue(rec["rescued"])
+
+    def test_advance_then_aid_accumulates_on_decayed_trust_only_once(self):
+        game = self.open()
+        cases = (("A", "help", .10), ("B", "secure", .90))
+        for name, action, g in cases:
+            game.handle_event(name, action)
+            self.assertAlmostEqual(game.records[name]["positive_trust"], g / (1 + g))
+            self.assertAlmostEqual(game.records[name]["last_response"], 2 * g / (2 + g))
+        game.advance_time(1)
+        for name, action, g in cases:
+            with self.subTest(action=action):
+                decayed = g / (1 + g) * 2 ** (-1 / 8)
+                self.assertAlmostEqual(trust_at(game.records[name], game.game_day)[0], decayed)
+                game.handle_event(name, "custom", 0)
+                game.handle_event(name, "take")
+                self.assertNotIn("already", game.handle_event(name, action))
+                self.assertEqual(json.loads(game.recent_events(1)[0]["details"])["g"], g)
+                expected = (decayed + g) / (1 + g)
+                self.assertAlmostEqual(game.records[name]["positive_trust"], expected)
+                self.assertIn("already", game.handle_event(name, action))
+                self.assertEqual(json.loads(game.recent_events(1)[0]["details"])["g"], 0)
+                self.assertAlmostEqual(game.records[name]["positive_trust"], expected)
+
+    def test_fractional_clock_and_independent_aid_restore_with_each_saved_npc(self):
+        game = self.open()
+        game.handle_event("A", "help")
+        game.handle_event("A", "secure")
+        game.handle_event("B", "help")
+        game.save_named("At zero")
+        with self.assertRaises(ValueError):
+            game.advance_time(0)
+        self.assertIn("already", game.handle_event("A", "help"))
+        game.advance_time(".25")
+        game.handle_event("A", "secure")
+        game.handle_event("B", "help")
+        game.save_named("Quarter day")
+        game.close()
+
+        game = self.open()
+        game.load_named("Quarter day")
+        self.assertNotIn("already", game.handle_event("A", "help"))
+        self.assertIn("already", game.handle_event("A", "secure"))
+        self.assertIn("already", game.handle_event("B", "help"))
+        self.assertNotIn("already", game.handle_event("B", "secure"))
+        game.load_named("At zero")
+        self.assertEqual(game.game_day, 0)
+        self.assertIn("already", game.handle_event("A", "help"))
+        self.assertIn("already", game.handle_event("A", "secure"))
+        game.handle_event("A", "hurt")
+        self.assertIn("afraid", game.handle_event("A", "secure"))
+        self.assertIn("already", game.handle_event("A", "help"))
+        game.reset()
+        self.assertNotIn("already", game.handle_event("A", "help"))
+        self.assertNotIn("already", game.handle_event("A", "secure"))
+
+    def test_rescue_dialogue_uses_the_npcs_decayed_negative_trust(self):
+        game = self.open(())
+        for name, half_life in (("Short memory", 1), ("Long memory", 16)):
+            game.add_npc(name, -1, 8, half_life)
+            game.handle_event(name, "hurt")
+        game.advance_time(4)
+        game.add_npc("Newcomer")
+        warm = game.handle_event("Newcomer", "secure")
+        self.assertIn("saved my life", warm)
+        self.assertNotIn("afraid", warm)
+        self.assertEqual(game.handle_event("Short memory", "secure"), warm)
+        self.assertIn("afraid", game.handle_event("Long memory", "secure"))
+
+    def test_v4_rescues_and_shelters_keep_their_original_meanings(self):
+        with sqlite3.connect(self.path) as old:
+            for sql in (*V1_SCHEMA, *MIGRATE_V1, *MIGRATE_V2, *MIGRATE_V3):
+                old.execute(sql)
+            old.execute(f"PRAGMA application_id={APPLICATION_ID}")
+            old.execute("PRAGMA user_version=4")
+            for slot in ("live", "saved", "named/Village"):
+                old.execute("INSERT INTO worlds (slot,game_day,selected_id) VALUES (?,2,'B')", (slot,))
+                for pos, (name, rescued, shelter, line) in enumerate((
+                    ("A", 1, 0, "Thank you for saving me."), ("B", 0, 1, "My shelter is safe."),
+                )):
+                    old.execute("""INSERT INTO npcs (slot,npc_id,position,epsilon,positive_half_life,
+                                   negative_half_life,created_day,rescued,secured,take_count,last_reaction,positive_trust)
+                                   VALUES (?,?,?,0,8,4,0,?,?,0,?,.4)""", (slot, name, pos, rescued, shelter, line))
+        external = self.folder / "v4.sqlite3"
+        external.write_bytes(self.path.read_bytes())
+        game = self.open(())
+        for source in ("live", "named", "external"):
+            with self.subTest(source=source):
+                if source == "named":
+                    game.load_named("Village")
+                elif source == "external":
+                    game.load(external)
+                records = game.records
+                self.assertTrue(records["A"]["rescued"])
+                self.assertFalse(records["B"]["rescued"])
+                self.assertTrue(records["B"]["secured"])
+                self.assertFalse(records["A"]["favor_done"] or records["B"]["favor_done"])
+                self.assertEqual((records["B"]["last_reaction"], records["B"]["positive_trust"]), ("My shelter is safe.", .4))
+                self.assertIn("already", game.handle_event("A", "secure"))
+                self.assertIn("wrench", game.handle_event("A", "help"))
+                self.assertIn("saved my life", game.handle_event("B", "secure"))
+        with sqlite3.connect(external) as old:
+            self.assertEqual(old.execute("PRAGMA user_version").fetchone()[0], 4)
+
+    def test_old_saves_recover_aid_dates_from_credited_events(self):
+        with sqlite3.connect(self.path) as old:
+            for sql in (*V1_SCHEMA, *MIGRATE_V1, *MIGRATE_V2, *MIGRATE_V3, *MIGRATE_V4):
+                old.execute(sql)
+            old.execute(f"PRAGMA application_id={APPLICATION_ID}")
+            old.execute("PRAGMA user_version=5")
+            history = (
+                (0, "secure", {"g": .9, "secured": True}),  # The earlier shelter interaction.
+                (1, "help", {"g": .1, "favor_done": True}),
+                (1.75, "secure", {"g": .9, "favor_done": True}),
+                (2.5, "help", {"g": 0, "favor_done": True}),
+                (2.5, "secure", {"g": 0, "favor_done": True}),
+                (2.5, "custom", {"g": .5}),
+            )
+            for slot, day in (("live", 2.5), ("named/Earlier", 1.75), ("saved", 1.75)):
+                old.execute("INSERT INTO worlds (slot,game_day,selected_id) VALUES (?,?,'A')", (slot, day))
+                old.execute("""INSERT INTO npcs (slot,npc_id,position,epsilon,positive_half_life,negative_half_life,
+                               created_day,last_interaction_day,rescued,take_count,last_reaction,favor_done,positive_trust)
+                               VALUES (?,'A',0,0,8,4,0,?,1,0,'Old line',1,.5)""", (slot, day))
+                old.executemany("INSERT INTO events VALUES (?,?,?,'A',?,?)", (
+                    (slot, seq, when, action, json.dumps(details))
+                    for seq, (when, action, details) in enumerate(history, start=1) if when <= day
+                ))
+        external = self.folder / "earlier.sqlite3"
+        external.write_bytes(self.path.read_bytes())
+        game = self.open(())
+        rec = game.records["A"]
+        self.assertEqual((rec["favor_done_day"], rec["rescued_day"], rec["last_reaction"]), (1, 1.75, "Old line"))
+        self.assertNotIn("already", game.handle_event("A", "help"))
+        self.assertNotIn("already", game.handle_event("A", "secure"))
+        game.load_named("Earlier")
+        self.assertIn("already", game.handle_event("A", "secure"))
+        self.assertNotIn("already", game.handle_event("A", "help"))
+        game.load(external)
+        self.assertIn("already", game.handle_event("A", "secure"))
+        self.assertNotIn("already", game.handle_event("A", "help"))
+        with sqlite3.connect(external) as old:
+            self.assertEqual(old.execute("PRAGMA user_version").fetchone()[0], 5)
+
+    def test_signed_custom_changes_only_trust_and_is_saved_without_a_response(self):
+        game = self.open()
+        game.handle_event("A", "take")
+        untouched = game.records["B"]
+        before = game.records["A"]
+        game.advance_time(4)
+        self.assertIsNone(game.handle_event("A", "custom", "+1"))
+        after = game.records["A"]
+        self.assertEqual(after["positive_trust"], .5)
+        self.assertAlmostEqual(after["negative_trust"], before["negative_trust"] / 2)
+        self.assertIsNone(game.handle_event("A", "custom", "−1"))
+        expected_negative = (after["negative_trust"] - 1) / 2
+        self.assertAlmostEqual(game.records["A"]["negative_trust"], expected_negative)
+        self.assertIsNone(game.handle_event("A", "custom", "-0"))
+        final = game.records["A"]
+        self.assertEqual((final["positive_trust"], final["negative_trust"], final["trust_day"]),
+                         (.5, expected_negative, 4))
+        for field in ("last_reaction", "last_response", "last_recall", "last_interaction_day",
+                      "favor_done", "rescued", "favor_done_day", "rescued_day", "secured", "take_count", "hurt_count"):
+            self.assertEqual(final[field], before[field])
+        events = game.recent_events(3)
+        self.assertEqual([item["action"] for item in events], ["custom"] * 3)
+        details = [json.loads(item["details"]) for item in events]
+        self.assertEqual([e["value"] for e in details], [0, -1, 1])
+        self.assertTrue(all("reaction" not in e and "response" not in e for e in details))
+        self.assertEqual(game.records["B"], untouched)
+        game.save_named("Adjusted")
+        game.handle_event("A", "hurt")
+        game.load_named("Adjusted")
+        self.assertEqual(game.records["A"], final)
+
+    def test_custom_validation_and_failed_log_roll_back_entire_adjustment(self):
+        game = self.open()
+        for value in ("", "words", True, None, float("nan"), float("inf"), "-1.01", "1.0000000000000000001"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                game.handle_event("A", "custom", value)
+        before = read_slot(game.db, "live")
+        game.db.execute("""CREATE TRIGGER fail_custom BEFORE INSERT ON events WHEN NEW.action='custom'
+                           BEGIN SELECT RAISE(ABORT, 'simulated failure'); END""")
+        with self.assertRaises(sqlite3.IntegrityError):
+            game.handle_event("A", "custom", ".375")
+        self.assertEqual(read_slot(game.db, "live"), before)
+        self.assertEqual(game.db.execute("SELECT COUNT(*) FROM operation_log WHERE action='custom'").fetchone()[0], 0)
+
+    def test_custom_trust_influences_future_dialogue_without_inventing_an_event(self):
+        game = self.open()
+        game.update_profile("C", 1, 8, 4)
+        game.handle_event("C", "custom", ".75")
+        self.assertIsNone(game.records["C"]["last_response"])
+        line = game.handle_event("C", "take")
+        self.assertIn("trust", line)
+        self.assertNotIn("help", line)
+        game.update_profile("B", -1, 8, 4)
+        game.handle_event("B", "custom", "-.75")
+        line = game.handle_event("B", "secure").lower()
+        self.assertIn("thank", line)
+        self.assertNotIn("took", line)
+        self.assertNotIn("hurt", line)
+
     def test_signed_recall_changes_only_the_response_to_opposing_events(self):
         game = self.open(())
-        positive_memory = .72 / 1.72
+        positive_memory = .1 / 1.1
         wariness = .2 / 1.2
         for first, second in (("help", "take"), ("take", "help")):
             for epsilon in (-1, 0, 1):
@@ -228,7 +519,7 @@ class ControlPanelTests(unittest.TestCase):
                         r, s = positive_memory + recall, .2
                     else:
                         recall = -wariness if epsilon < 0 else 0
-                        r, s = .72, wariness - recall
+                        r, s = .10, wariness - recall
                     self.assertAlmostEqual(rec["last_recall"], recall)
                     self.assertAlmostEqual(rec["last_response"], 2 * (r - s) / (r + s + 2))
                     self.assertAlmostEqual(rec["positive_trust"], positive_memory)
@@ -295,7 +586,8 @@ class ControlPanelTests(unittest.TestCase):
         game.save_profile_checkpoint("A", "-0", 8, 4)
         values = game.db.execute("SELECT epsilon FROM npcs WHERE npc_id='A' ORDER BY slot").fetchall()
         self.assertEqual([row[0] for row in values], [0.0, 0.0])
-        self.assertTrue(game.records["A"]["rescued"])
+        self.assertTrue(game.records["A"]["favor_done"])
+        self.assertFalse(game.records["A"]["rescued"])
         game.handle_event("A", "help")
         self.assertEqual(json.loads(game.recent_events(1)[0]["details"])["g"], 0)
         self.assertEqual(game.load(), "A")
@@ -381,6 +673,70 @@ class ControlPanelTests(unittest.TestCase):
             self.assertEqual(read_slot(g.db, "live"), expected)
         self.assertEqual(g.db.execute("SELECT COUNT(*) FROM operation_log").fetchone()[0], log_before + 3)
         self.assertEqual(g.db.execute("PRAGMA foreign_key_check").fetchall(), [])
+
+    def test_delete_selected_checkpoint_preserves_live_and_other_saves_after_restart(self):
+        g = self.open()
+        g.handle_event("A", "help")
+        g.save_named("live")
+        g.advance_time(2)
+        g.save_named("村口")
+        kept = read_slot(g.db, "named/村口")
+        g.handle_event("B", "take")
+        current = read_slot(g.db, "live")
+        g.delete_named("live", expected_revision=g.save_revision("live"))
+        for table in ("worlds", "npcs", "events"):
+            self.assertIsNone(g.db.execute(f"SELECT 1 FROM {table} WHERE slot='named/live'").fetchone())
+        self.assertEqual(g.db.execute("PRAGMA foreign_key_check").fetchall(), [])
+        g.close()
+        g = self.open()
+        self.assertEqual(read_slot(g.db, "live"), current)
+        self.assertEqual(list(g.list_saves()), ["村口"])
+        with self.assertRaises(FileNotFoundError):
+            g.load_named("live")
+        g.load_named("村口")
+        self.assertEqual(read_slot(g.db, "live"), kept)
+        g.delete_named("村口", expected_revision=g.save_revision("村口"))
+        self.assertEqual(g.list_saves(), {})
+
+    def test_delete_confirmation_expires_after_overwrite_or_name_reuse(self):
+        a, b = self.open(), self.open()
+        a.save_named("村口")
+        first = a.save_revision("村口")
+        b.save_named("村口", expected_revision=first)
+        with self.assertRaises(ValueError):
+            a.delete_named("村口", expected_revision=first)
+        second = b.save_revision("村口")
+        b.delete_named("村口", expected_revision=second)
+        b.save_named("村口")
+        for stale in (first, second):
+            with self.assertRaises(ValueError):
+                a.delete_named("村口", expected_revision=stale)
+        self.assertEqual(list(a.list_saves()), ["村口"])
+
+    def test_deleted_legacy_save_stays_out_of_list_even_when_json_is_present(self):
+        path = self.folder / "npc_save.json"
+        data = json.dumps({"version": 1, "records": {}, "selected_id": None})
+        path.write_text(data, encoding="utf-8")
+        for import_first in (False, True):
+            with self.subTest(import_first=import_first):
+                self.path = self.folder / f"legacy-{import_first}.sqlite3"
+                g = self.open(())
+                if import_first:
+                    g.load_named(LEGACY_SAVE_NAME)
+                g.delete_named(LEGACY_SAVE_NAME, expected_revision=g.save_revision(LEGACY_SAVE_NAME))
+                g.close()
+                g = self.open(())
+                self.assertEqual(g.list_saves(), {})
+                with self.assertRaises(FileNotFoundError):
+                    g.load_named(LEGACY_SAVE_NAME)
+                self.assertEqual(path.read_text(encoding="utf-8"), data)
+                g.save_named(LEGACY_SAVE_NAME)
+                self.assertEqual(g.list_saves(), {LEGACY_SAVE_NAME: (0, 0)})
+                g.delete_named(LEGACY_SAVE_NAME, expected_revision=g.save_revision(LEGACY_SAVE_NAME))
+                self.assertEqual(g.list_saves(), {})
+                path.write_text(json.dumps({"version": 1, "records": {"新角色": {}}}), encoding="utf-8")
+                self.assertIn(LEGACY_SAVE_NAME, g.list_saves())
+                path.write_text(data, encoding="utf-8")
 
     def test_duplicate_needs_current_confirmation_and_draft_is_applied_only_on_success(self):
         a, b = self.open(), self.open()
@@ -577,8 +933,8 @@ class ExcelRosterTests(unittest.TestCase):
         for row, col in ((4, "A"), (4, "B"), (4, "C"), (4, "D"), (5, "A"), (5, "B"),
                          (5, "C"), (5, "D"), (7, "A"), (7, "B"), (7, "C"), (7, "D"),
                          (8, "C"), (8, "D")):
-            self.assertIn(f"第 {row} 行 {col} 列", str(error))
-        self.assertIn("与第 2 行重复", str(error))
+            self.assertIn(f"Row {row}, column {col}", str(error))
+        self.assertIn("from row 2", str(error))
         self.assertEqual(len(error.issues), 14)
         self.assertEqual(self.snapshot(), before)
         corrected = self.workbook([self.header, ("有效", 8, 4, .2), ("更正", 2.25, 3, -.25)])
@@ -592,7 +948,7 @@ class ExcelRosterTests(unittest.TestCase):
         self.assertEqual(self.game.import_excel(path), ["A", "name"])
         self.assertEqual(self.game.records["A"]["epsilon"], -.125)
         path = self.workbook([("姓名", "8", 4, 0)])
-        with self.assertRaisesRegex(ExcelImportError, "第 1 行 B 列"):
+        with self.assertRaisesRegex(ExcelImportError, "Row 1, column B"):
             self.game.import_excel(path)
 
     def test_cached_numeric_formula_and_stale_used_range(self):
@@ -614,13 +970,13 @@ class ExcelRosterTests(unittest.TestCase):
     def test_empty_unreadable_or_unsupported_workbooks(self):
         before = self.snapshot()
         for rows in ([], [self.header, ()]):
-            with self.assertRaisesRegex(ExcelImportError, "没有可导入"):
+            with self.assertRaisesRegex(ExcelImportError, "No NPCs to import"):
                 self.game.import_excel(self.workbook(rows))
         bad = self.folder / "损坏.xlsx"
         bad.write_bytes(b"broken")
-        with self.assertRaisesRegex(ValueError, "无法读取"):
+        with self.assertRaisesRegex(ValueError, "Cannot read"):
             self.game.import_excel(bad)
-        with self.assertRaisesRegex(ValueError, "格式"):
+        with self.assertRaisesRegex(ValueError, "format"):
             self.game.import_excel(self.folder / "wrong.csv")
         self.assertEqual(self.snapshot(), before)
 

@@ -9,7 +9,7 @@ class ExcelImportError(ValueError):
     def __init__(self, sheet, issues):
         self.sheet = sheet
         self.issues = tuple(issues)
-        super().__init__(f"工作表「{sheet}」\n" + "\n".join(self.issues))
+        super().__init__(f'Worksheet "{sheet}"\n' + "\n".join(self.issues))
 
 
 HEADERS = (
@@ -48,7 +48,7 @@ def _read_xlsx(path):
     try:
         sheet = next((s for s in book.worksheets if s.sheet_state == "visible"), None)
         if sheet is None:
-            raise ValueError("工作簿中没有可见工作表。")
+            raise ValueError("The workbook has no visible worksheet.")
         # Some Excel writers leave a stale A1:A1 dimension in an otherwise populated sheet.
         sheet.reset_dimensions()
         rows = (
@@ -67,7 +67,7 @@ def _read_xls(path):
     try:
         sheet = next((s for s in (book.sheet_by_index(i) for i in range(book.nsheets)) if s.visibility == 0), None)
         if sheet is None:
-            raise ValueError("工作簿中没有可见工作表。")
+            raise ValueError("The workbook has no visible worksheet.")
 
         def cells(index):
             values = []
@@ -90,14 +90,14 @@ def read_roster(path):
     readers = {".xlsx": _read_xlsx, ".xls": _read_xls}
     reader = readers.get(path.suffix.lower())
     if reader is None:
-        raise ValueError("请选择 .xlsx 或 .xls 格式的 Excel 文件。")
+        raise ValueError("Choose an Excel file in .xlsx or .xls format.")
     try:
         title, rows = reader(path)
     except ImportError as exc:
-        raise ValueError("缺少 Excel 读取组件。请运行随附的更新包，或安装 openpyxl 和 xlrd。") from exc
+        raise ValueError("Install openpyxl and xlrd in the project Python environment to read Excel files.") from exc
     except Exception as exc:
         # Libraries raise different exceptions for incomplete, corrupt or password-protected files.
-        raise ValueError(f"无法读取「{path.name}」。请确认文件可打开并已解除密码保护。\n{exc}") from exc
+        raise ValueError(f'Cannot read "{path.name}". Check that it opens in Excel and is not password-protected.\n{exc}') from exc
     if not rows:
-        raise ExcelImportError(title, ["没有可导入的 NPC。请在 A 至 D 列填写数据。"])
+        raise ExcelImportError(title, ["No NPCs to import. Enter roster data in columns A through D."])
     return title, rows
